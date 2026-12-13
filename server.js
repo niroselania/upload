@@ -1,271 +1,196 @@
 import express from "express";
-import multer from "multer";
-import fs from "node:fs/promises";
-import { createReadStream } from "node:fs";
-import os from "node:os";
-import path from "node:path";
 import crypto from "node:crypto";
+import {
+  UPLOAD_DIR,
+  saveStream,
+  sanitizeRelativePath,
+  listFolder,
+  makeFolder,
+  storageStatus
+} from "./lib/storage.js";
+import { addHistory, getHistory } from "./lib/history.js";
+import { startTelegramBot, telegramStatus } from "./lib/telegram.js";
 
 const PORT = Number(process.env.PORT || 3000);
-const TARGET_URL =
-  process.env.TARGET_URL ||
-  "http://patagonia.serveftp.com/modules/icewhale_files/#/files/HDD-500/UPLOAD%20EXT";
-const TARGET_MODE = (process.env.TARGET_MODE || "webdav").toLowerCase();
 const MAX_FILE_SIZE_MB = Number(process.env.MAX_FILE_SIZE_MB || 5120);
-const UPLOAD_DIR = process.env.UPLOAD_DIR || "/uploads";
 const UPLOAD_USER = process.env.UPLOAD_USER || "";
 const UPLOAD_PASS = process.env.UPLOAD_PASS || "";
 const PUBLIC_BASE_PATH = normalizeBasePath(process.env.PUBLIC_BASE_PATH || "/");
-const PUBLIC_URL =
-  process.env.PUBLIC_URL ||
-  "http://patagonia.serveftp.com/modules/icewhale_files/#/files/HDD-500/UPLOAD%20EXT";
+const STORAGE_LABEL = process.env.STORAGE_LABEL || "\\\\192.168.1.95\\Storage1";
+const SESSION_HOURS = Number(process.env.SESSION_HOURS || 72);
+// Si no se define, se genera una al arrancar (las sesiones se cierran al reiniciar el contenedor).
+const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString("hex");
+
+if (!UPLOAD_USER || !UPLOAD_PASS) {
+  console.error("Error: UPLOAD_USER y UPLOAD_PASS son obligatorios.");
+  process.exit(1);
+}
 
 const app = express();
 const router = express.Router();
-const uploadRoot = path.join(os.tmpdir(), "internal-uploader");
-const upload = multer({
-  dest: uploadRoot,
-  limits: {
-    fileSize: MAX_FILE_SIZE_MB * 1024 * 1024
+app.set("trust proxy", true);
+
+router.use(express.static("public", { extensions: ["html"] }));
+router.use("/api", express.json({ limit: "64kb" }));
+
+/* ---------- Autenticacion simple con token firmado ---------- */
+
+function sign(payload) {
+  return crypto.createHmac("sha256", SESSION_SECRET).update(payload).digest("base64url");
+}
+
+function createToken(user) {
+  const payload = Buffer.from(JSON.stringify({ u: user, exp: Date.now() + SESSION_HOURS * 3600_000 })).toString(
+    "base64url"
+  );
+  return `${payload}.${sign(payload)}`;
+}
+
+function verifyToken(token) {
+  const [payload, signature] = String(token || "").split(".");
+  if (!payload || !signature) return null;
+  const expected = sign(payload);
+  if (expected.length !== signature.length || !crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(signature))) {
+    return null;
   }
+  try {
+    const data = JSON.parse(Buffer.from(payload, "base64url").toString());
+    return data.exp > Date.now() ? data : null;
+  } catch {
+    return null;
+  }
+}
+
+function safeEqual(a, b) {
+  const ha = crypto.createHash("sha256").update(String(a)).digest();
+  const hb = crypto.createHash("sha256").update(String(b)).digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
+
+const failedLogins = new Map(); // ip -> { count, until }
+
+router.post("/api/login", (req, res) => {
+  const ip = req.ip;
+  const entry = failedLogins.get(ip);
+  if (entry?.until > Date.now()) {
+    return res.status(429).json({ error: "Demasiados intentos. Esperá un minuto." });
+  }
+  const { user = "", pass = "" } = req.body || {};
+  if (safeEqual(user, UPLOAD_USER) && safeEqual(pass, UPLOAD_PASS)) {
+    failedLogins.delete(ip);
+    return res.json({ token: createToken(user), user });
+  }
+  const count = entry?.until && entry.until <= Date.now() ? 1 : (entry?.count || 0) + 1;
+  failedLogins.set(ip, { count, until: count >= 5 ? Date.now() + 60_000 : 0 });
+  return res.status(401).json({ error: "Usuario o contraseña incorrectos." });
 });
 
-router.use(express.static("public"));
+function requireAuth(req, res, next) {
+  const header = req.get("authorization") || "";
+  const token = header.startsWith("Bearer ") ? header.slice(7) : "";
+  const session = verifyToken(token);
+  if (!session) return res.status(401).json({ error: "Sesión vencida. Volvé a ingresar." });
+  req.user = session.u;
+  next();
+}
+
+/* ---------- API ---------- */
 
 router.get("/api/config", (_req, res) => {
+  res.json({ maxFileSizeMb: MAX_FILE_SIZE_MB, storageLabel: STORAGE_LABEL });
+});
+
+router.get("/api/status", requireAuth, async (_req, res) => {
   res.json({
-    targetUrl: TARGET_URL,
-    publicUrl: PUBLIC_URL,
-    publicBasePath: PUBLIC_BASE_PATH,
-    targetMode: TARGET_MODE,
-    uploadDir: TARGET_MODE === "local" ? UPLOAD_DIR : undefined,
-    maxFileSizeMb: MAX_FILE_SIZE_MB,
-    hashUrlWarning: TARGET_URL.includes("#")
+    storage: { label: STORAGE_LABEL, mount: UPLOAD_DIR, ...(await storageStatus()) },
+    telegram: telegramStatus,
+    maxFileSizeMb: MAX_FILE_SIZE_MB
   });
 });
 
-router.post("/api/upload", upload.array("files"), async (req, res) => {
-  const user = String(req.body.user || "");
-  const pass = String(req.body.pass || "");
-  const paths = normalizePaths(req.body.relativePaths);
-
-  if (!user || !pass) {
-    await cleanup(req.files);
-    return res.status(400).json({ error: "Faltan usuario o contraseña." });
-  }
-
-  if (TARGET_MODE === "local") {
-    if (user !== UPLOAD_USER || pass !== UPLOAD_PASS) {
-      await cleanup(req.files);
-      return res.status(401).json({ error: "Usuario o contraseña incorrectos." });
-    }
-  } else if (UPLOAD_USER && UPLOAD_PASS && (user !== UPLOAD_USER || pass !== UPLOAD_PASS)) {
-    await cleanup(req.files);
-    return res.status(401).json({ error: "Usuario o contraseña incorrectos." });
-  }
-
-  if (!req.files?.length) {
-    return res.status(400).json({ error: "No se recibieron archivos." });
-  }
-
-  const authorization = `Basic ${Buffer.from(`${user}:${pass}`).toString("base64")}`;
-  const results = [];
-
+router.get("/api/folders", requireAuth, async (req, res, next) => {
   try {
-    for (const [index, file] of req.files.entries()) {
-      const relativePath = sanitizeRelativePath(paths[index] || file.originalname);
-      const result = await uploadFile(file, relativePath, authorization);
+    res.json(await listFolder(req.query.path || ""));
+  } catch (error) {
+    next(error);
+  }
+});
 
-      results.push(result);
+router.post("/api/folders", requireAuth, async (req, res, next) => {
+  try {
+    const base = sanitizeRelativePath(req.body?.path || "");
+    const name = sanitizeRelativePath(req.body?.name || "");
+    if (!name) return res.status(400).json({ error: "Poné un nombre de carpeta." });
+    res.json({ path: await makeFolder(base ? `${base}/${name}` : name) });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.get("/api/history", requireAuth, async (_req, res) => {
+  res.json(await getHistory(60));
+});
+
+/**
+ * Subida de UN archivo por request, como cuerpo binario.
+ *   POST /api/upload?dir=Carpeta/Destino&path=sub/carpeta/archivo.ext
+ * Se guarda directo en el almacenamiento (sin copia temporal en el contenedor).
+ */
+router.post("/api/upload", requireAuth, async (req, res, next) => {
+  try {
+    const dir = sanitizeRelativePath(req.query.dir || "");
+    const rel = sanitizeRelativePath(req.query.path || "");
+    if (!rel) return res.status(400).json({ error: "Falta el nombre del archivo." });
+
+    const length = Number(req.get("content-length") || 0);
+    if (length > MAX_FILE_SIZE_MB * 1024 * 1024) {
+      return res.status(413).json({ error: `El archivo supera el máximo de ${MAX_FILE_SIZE_MB} MB.` });
     }
 
-    const failed = results.filter((item) => !item.ok);
-    res.status(failed.length ? 502 : 200).json({
-      ok: failed.length === 0,
-      uploaded: results.length - failed.length,
-      failed: failed.length,
-      results
-    });
+    const saved = await saveStream(req, dir ? `${dir}/${rel}` : rel);
+    await addHistory({ source: "web", user: req.user, path: saved.path, size: saved.size });
+    console.log(`[web] ${req.user} -> ${saved.path} (${saved.size} bytes)`);
+    res.status(201).json({ ok: true, ...saved });
   } catch (error) {
-    res.status(500).json({ error: error.message || "Error inesperado." });
-  } finally {
-    await cleanup(req.files);
+    if (req.destroyed || error.code === "ERR_STREAM_PREMATURE_CLOSE" || error.code === "ECONNRESET") {
+      console.warn("[web] Subida cancelada por el cliente.");
+      return;
+    }
+    next(error);
   }
+});
+
+router.use("/api", (error, _req, res, _next) => {
+  console.error("API error:", error.message);
+  const status = error.status || (error.code === "ENOENT" ? 404 : 500);
+  const messages = {
+    ENOENT: "La carpeta no existe.",
+    EACCES: "Sin permiso de escritura en el almacenamiento.",
+    EPERM: "Sin permiso de escritura en el almacenamiento.",
+    ENOSPC: "No queda espacio en el almacenamiento.",
+    EHOSTDOWN: "No se puede llegar al servidor de archivos.",
+    EIO: "Error de entrada/salida con el servidor de archivos."
+  };
+  res.status(status).json({ error: messages[error.code] || error.message || "Error inesperado." });
 });
 
 app.use(PUBLIC_BASE_PATH, router);
+if (PUBLIC_BASE_PATH !== "/") app.get("/", (_req, res) => res.redirect(PUBLIC_BASE_PATH));
 
-if (PUBLIC_BASE_PATH !== "/") {
-  app.get("/", (_req, res) => res.redirect(PUBLIC_BASE_PATH));
-}
-
-app.listen(PORT, () => {
-  if (TARGET_MODE === "local" && (!UPLOAD_USER || !UPLOAD_PASS)) {
-    console.error("Error: UPLOAD_USER y UPLOAD_PASS son obligatorios en modo local.");
-    process.exit(1);
-  }
-
-  console.log(`Uploader listening on http://0.0.0.0:${PORT}`);
-  console.log(`Public base path: ${PUBLIC_BASE_PATH}`);
-  console.log(`Target mode: ${TARGET_MODE}`);
-  console.log(`Upload dir: ${UPLOAD_DIR}`);
-  if (TARGET_MODE === "local") {
-    console.log(`Auth: habilitada (usuario ${UPLOAD_USER})`);
-  }
+const server = app.listen(PORT, async () => {
+  console.log(`Uploader escuchando en http://0.0.0.0:${PORT}${PUBLIC_BASE_PATH}`);
+  console.log(`Almacenamiento: ${STORAGE_LABEL} montado en ${UPLOAD_DIR}`);
+  const status = await storageStatus();
+  if (!status.ok) console.error(`ATENCION: no se puede escribir en ${UPLOAD_DIR} (${status.error}). Revisá el montaje SMB.`);
+  startTelegramBot();
 });
+// Archivos grandes por redes lentas: sin timeout de request
+server.requestTimeout = 0;
+server.headersTimeout = 120_000;
 
 function normalizeBasePath(value) {
   const normalized = `/${String(value || "/")
     .trim()
     .replace(/^\/+|\/+$/g, "")}`;
   return normalized === "/" ? "/" : normalized;
-}
-
-async function uploadFile(file, relativePath, authorization) {
-  if (TARGET_MODE === "local") {
-    return saveLocal(file, relativePath);
-  }
-
-  if (TARGET_MODE === "post") {
-    return uploadWithPost(file, relativePath, authorization);
-  }
-
-  return uploadWithWebDav(file, relativePath, authorization);
-}
-
-async function saveLocal(file, relativePath) {
-  const safePath = sanitizeRelativePath(relativePath);
-  const destination = path.resolve(UPLOAD_DIR, safePath);
-  const root = path.resolve(UPLOAD_DIR);
-
-  if (destination !== root && !destination.startsWith(`${root}${path.sep}`)) {
-    return {
-      id: crypto.randomUUID(),
-      path: relativePath,
-      ok: false,
-      status: 400,
-      message: "Ruta invalida."
-    };
-  }
-
-  await fs.mkdir(path.dirname(destination), { recursive: true });
-  await fs.copyFile(file.path, destination);
-  const stat = await fs.stat(destination);
-  console.log(`Saved upload: ${safePath} -> ${destination} (${stat.size} bytes)`);
-
-  return {
-    id: crypto.randomUUID(),
-    path: safePath,
-    savedTo: destination,
-    size: stat.size,
-    ok: true,
-    status: 201,
-    message: "Guardado"
-  };
-}
-
-function normalizePaths(value) {
-  if (!value) return [];
-  if (Array.isArray(value)) return value.map(String);
-  try {
-    const parsed = JSON.parse(value);
-    return Array.isArray(parsed) ? parsed.map(String) : [];
-  } catch {
-    return [];
-  }
-}
-
-function sanitizeRelativePath(value) {
-  return String(value)
-    .replaceAll("\\", "/")
-    .split("/")
-    .filter((part) => part && part !== "." && part !== "..")
-    .join("/");
-}
-
-async function uploadWithWebDav(file, relativePath, authorization) {
-  const url = buildTargetUrl(relativePath);
-  await ensureWebDavFolders(relativePath, authorization);
-
-  const response = await fetch(url, {
-    method: "PUT",
-    headers: {
-      authorization,
-      "content-type": file.mimetype || "application/octet-stream",
-      "content-length": String(file.size)
-    },
-    body: createReadStream(file.path),
-    duplex: "half"
-  });
-
-  return responseToResult(response, relativePath);
-}
-
-async function ensureWebDavFolders(relativePath, authorization) {
-  const folders = relativePath.split("/").slice(0, -1);
-  let current = "";
-
-  for (const folder of folders) {
-    current = current ? `${current}/${folder}` : folder;
-    await fetch(buildTargetUrl(`${current}/`), {
-      method: "MKCOL",
-      headers: { authorization }
-    });
-  }
-}
-
-async function uploadWithPost(file, relativePath, authorization) {
-  const form = new FormData();
-  const bytes = await fs.readFile(file.path);
-  form.set("file", new Blob([bytes], { type: file.mimetype || "application/octet-stream" }), path.basename(relativePath));
-  form.set("path", relativePath);
-
-  const response = await fetch(stripHash(TARGET_URL), {
-    method: "POST",
-    headers: { authorization },
-    body: form
-  });
-
-  return responseToResult(response, relativePath);
-}
-
-function buildTargetUrl(relativePath) {
-  const base = stripHash(TARGET_URL).replace(/\/+$/, "");
-  const encodedPath = relativePath
-    .split("/")
-    .map((part) => encodeURIComponent(part))
-    .join("/");
-  return `${base}/${encodedPath}`;
-}
-
-function stripHash(url) {
-  return url.split("#")[0];
-}
-
-async function responseToResult(response, relativePath) {
-  const requestId = crypto.randomUUID();
-  const message = response.ok ? "Subido" : await safeResponseText(response);
-
-  return {
-    id: requestId,
-    path: relativePath,
-    ok: response.ok || response.status === 201 || response.status === 204,
-    status: response.status,
-    message
-  };
-}
-
-async function safeResponseText(response) {
-  try {
-    const text = await response.text();
-    return text.slice(0, 500) || response.statusText;
-  } catch {
-    return response.statusText;
-  }
-}
-
-async function cleanup(files = []) {
-  await Promise.all(
-    files.map((file) => fs.rm(file.path, { force: true }).catch(() => undefined))
-  );
 }

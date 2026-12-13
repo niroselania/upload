@@ -3,61 +3,131 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Upload interno</title>
+    <meta name="theme-color" content="#0f1720" />
+    <title>Uploader · Storage1</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%2322c55e' d='M12 3l5 5h-3v6h-4V8H7zm-7 14h14v4H5z'/%3E%3C/svg%3E" />
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
-    <main class="shell">
-      <section class="panel" aria-labelledby="title">
-        <div class="heading">
-          <p class="eyebrow">Servidor interno</p>
-          <h1 id="title">Upload EXT</h1>
-          <p id="target" class="target">Cargando destino...</p>
+    <!-- ===== Login ===== -->
+    <main id="loginView" class="login-view" hidden>
+      <form id="loginForm" class="card login-card">
+        <div class="brand">
+          <span class="logo" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><path d="M12 3l5 5h-3v6h-4V8H7zm-7 14h14v4H5z" /></svg>
+          </span>
+          <div>
+            <h1>Uploader</h1>
+            <p class="muted" id="loginTarget">Servidor de archivos</p>
+          </div>
         </div>
-
-        <form id="uploadForm" class="form">
-          <div class="auth-grid">
-            <label>
-              Usuario
-              <input id="user" name="user" autocomplete="username" required />
-            </label>
-            <label>
-              Contraseña
-              <input id="pass" name="pass" type="password" autocomplete="current-password" required />
-            </label>
-          </div>
-
-          <div class="actions">
-            <label class="upload-button">
-              <input id="files" type="file" multiple />
-              Elegir archivos
-            </label>
-            <label class="upload-button secondary">
-              <input id="folder" type="file" webkitdirectory directory multiple />
-              Elegir carpeta
-            </label>
-          </div>
-
-          <div id="dropZone" class="drop-zone">
-            <strong>Soltá archivos o carpetas acá</strong>
-            <span>También podés usar los botones de arriba.</span>
-          </div>
-
-          <div class="summary">
-            <span id="fileCount">Sin archivos seleccionados</span>
-            <button id="submit" type="submit" disabled>Subir</button>
-          </div>
-        </form>
-
-        <div class="progress-wrap" aria-live="polite">
-          <progress id="progress" value="0" max="100"></progress>
-          <span id="status">Esperando selección.</span>
-        </div>
-
-        <ol id="fileList" class="file-list"></ol>
-      </section>
+        <label>Usuario<input id="user" autocomplete="username" required autofocus /></label>
+        <label>Contraseña<input id="pass" type="password" autocomplete="current-password" required /></label>
+        <button type="submit" class="btn primary block">Ingresar</button>
+        <p id="loginError" class="error" role="alert"></p>
+      </form>
     </main>
 
+    <!-- ===== App ===== -->
+    <div id="appView" class="app" hidden>
+      <header class="topbar">
+        <div class="brand small">
+          <span class="logo" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><path d="M12 3l5 5h-3v6h-4V8H7zm-7 14h14v4H5z" /></svg>
+          </span>
+          <strong>Uploader</strong>
+        </div>
+        <div class="chips">
+          <span id="storageChip" class="chip" title="Almacenamiento"><i class="dot"></i><span>Almacenamiento…</span></span>
+          <a id="telegramChip" class="chip" target="_blank" rel="noopener" title="Bot de Telegram"><i class="dot"></i><span>Telegram…</span></a>
+        </div>
+        <div class="user-box">
+          <span id="whoami" class="muted"></span>
+          <button id="logout" class="btn ghost sm" type="button">Salir</button>
+        </div>
+      </header>
+
+      <main class="layout">
+        <section class="card main-card">
+          <!-- Destino -->
+          <div class="section-head">
+            <h2>Destino</h2>
+            <button id="newFolderBtn" class="btn ghost sm" type="button">+ Nueva carpeta</button>
+          </div>
+          <nav id="breadcrumb" class="breadcrumb" aria-label="Carpeta destino"></nav>
+          <div id="folders" class="folders"></div>
+
+          <!-- Zona de carga -->
+          <div id="dropZone" class="drop-zone" tabindex="0">
+            <svg viewBox="0 0 24 24" class="drop-icon" aria-hidden="true">
+              <path d="M19 15v4H5v-4H3v6h18v-6zM11 4.8V16h2V4.8l3.6 3.6L18 7l-6-6-6 6 1.4 1.4z" />
+            </svg>
+            <strong>Arrastrá archivos o carpetas acá</strong>
+            <span class="muted">o</span>
+            <div class="actions">
+              <label class="btn primary">
+                <input id="files" type="file" multiple hidden />
+                Elegir archivos
+              </label>
+              <label class="btn secondary">
+                <input id="folder" type="file" webkitdirectory directory multiple hidden />
+                Elegir carpeta
+              </label>
+            </div>
+            <span class="muted tiny" id="limitText"></span>
+          </div>
+
+          <!-- Cola -->
+          <div class="queue-head" id="queueHead" hidden>
+            <div>
+              <strong id="queueTitle">0 archivos</strong>
+              <span id="queueInfo" class="muted"></span>
+            </div>
+            <div class="actions">
+              <button id="clearBtn" class="btn ghost sm" type="button">Limpiar</button>
+              <button id="uploadBtn" class="btn primary" type="button">Subir</button>
+            </div>
+          </div>
+          <div id="totalBar" class="bar total" hidden><span></span></div>
+          <ul id="queue" class="queue"></ul>
+        </section>
+
+        <aside class="side">
+          <section class="card">
+            <div class="section-head">
+              <h2>Últimas subidas</h2>
+              <button id="refreshHistory" class="btn ghost sm" type="button" title="Actualizar">↻</button>
+            </div>
+            <ul id="history" class="history"></ul>
+          </section>
+
+          <section class="card tg-card">
+            <h2>Subir desde Telegram</h2>
+            <p class="muted" id="tgText">Mandale un archivo al bot y se guarda en el servidor.</p>
+            <ul class="tips">
+              <li><code>/carpeta Facturas/2026</code> cambia el destino</li>
+              <li>Leyenda <code>&gt;Fotos/Viaje</code> lo manda a otra carpeta solo esa vez</li>
+              <li>Leyenda <code>nombre: contrato.pdf</code> lo renombra</li>
+              <li><code>/id</code> te dice tu ID para habilitarte</li>
+            </ul>
+          </section>
+        </aside>
+      </main>
+    </div>
+
+    <dialog id="folderDialog" class="card dialog">
+      <form method="dialog" id="folderForm">
+        <h2>Nueva carpeta</h2>
+        <p class="muted tiny" id="folderParent"></p>
+        <input id="folderName" placeholder="Nombre de la carpeta" required />
+        <div class="actions end">
+          <button class="btn ghost" value="cancel" formnovalidate>Cancelar</button>
+          <button class="btn primary" value="ok">Crear</button>
+        </div>
+      </form>
+    </dialog>
+
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
     <script src="app.js"></script>
   </body>
 </html>
