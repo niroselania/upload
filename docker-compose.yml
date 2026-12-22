@@ -19,7 +19,7 @@ services:
       PORT: "3000"
       PUBLIC_BASE_PATH: "/"
       UPLOAD_DIR: "/UPLOAD"
-      STORAGE_LABEL: '\\192.168.1.95\Storage1'
+      STORAGE_LABEL: '//192.168.1.92/WD 1TB (Umbrel)/Upload'
       UPLOAD_USER: "${UPLOAD_USER}"
       UPLOAD_PASS: "${UPLOAD_PASS}"
       SESSION_SECRET: "${SESSION_SECRET:-}"
@@ -54,7 +54,7 @@ volumes:
     driver: local
     driver_opts:
       type: cifs
-      device: "//192.168.1.95/Storage1"
+      device: "//192.168.1.92/WD 1TB (Umbrel)/Upload"
       # Si la carpeta compartida no tiene usuario (acceso invitado) reemplazar username/password por: guest
       o: "username=${SMB_USER},password=${SMB_PASS},vers=3.0,uid=0,gid=0,file_mode=0664,dir_mode=0775,iocharset=utf8,nobrl"
   uploader-data:
